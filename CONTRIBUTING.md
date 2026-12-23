@@ -9,14 +9,47 @@ testing requirements, and operational scripts you need to know about.
 - [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/install-stellar-cli)
 - `sha256sum` (standard on Linux; `brew install coreutils` on macOS)
 
-## Adding a Contract
+## Adding a new contract
+
+Use this checklist for a new deployable contract:
+
+1. **Create the crate.** Add `contracts/<name>/Cargo.toml` and the contract
+   implementation and tests. Use the directory name as the lowercase kebab-case
+   Cargo package name.
+2. **Register workspace membership.** The root `Cargo.toml` member glob
+   (`contracts/*`) includes a normal contract crate. Confirm it appears in
+   `cargo metadata --no-deps --format-version 1`. Nested packages such as
+   `contracts/<name>/fuzz` are not covered by the glob; add each to
+   `[workspace].members` explicitly.
+3. **Register errors and docs.** Add new public error codes and descriptions to
+   the canonical registry in `crates/hermes-errors/src/lib.rs`. Keep codes
+   unique and stable, then update the contract's error documentation and
+   stability tests. Follow the existing contract build/code-generation pattern.
+4. **Add focused tests.** Cover successful state changes, authorization,
+   invalid input, boundaries, and failure behavior. Ensure the tests are
+   discovered by `cargo test --workspace`.
+5. **Add a benchmark baseline when applicable.** Put Criterion benchmarks and
+   per-contract thresholds under `contracts/<name>/benches/`, add the contract's
+   measurements to `benchmarks/baseline.json`, and register or extend its job in
+   `.github/workflows/benchmarks.yml`. Do not claim a baseline until it is
+   measured from the new contract.
+6. **Add a runnable fuzz target when applicable.** Create a nested
+   `contracts/<name>/fuzz` package and at least one target that exercises a
+   meaningful input/state path. Add the fuzz package to the root workspace and
+   its target to the fuzz manifest; a placeholder without a `fuzz_target!`
+   entry point does not provide coverage.
+7. **Verify CI coverage.** Confirm the root CI workflow builds, lints, and tests
+   the new crate. Update `.github/workflows/ci.yml` or
+   `.github/workflows/benchmarks.yml` if the new tests, fuzzing, or benchmarks
+   need explicit job registration.
+8. **Build and format.** Run the checks below, plus any contract-specific test,
+   benchmark, or fuzz commands added for this crate.
 
 Create a crate directly under `contracts/`, with its Cargo package name matching
-the directory name (use lowercase kebab-case). The workspace's
-`contracts/*` member glob automatically registers these crates; no edit to the
-workspace member list is needed for a normal contract. Nested packages such as
-fuzz targets are not covered by that glob and must be added explicitly to the
-workspace in `Cargo.toml`.
+the directory name (use lowercase kebab-case). The workspace's `contracts/*`
+member glob automatically registers normal contract crates. Nested packages,
+including fuzz targets, must be added explicitly to the workspace in
+`Cargo.toml`.
 
 A contract crate should expose both a Rust library and a deployable WASM
 library. For example, `contracts/my-contract/Cargo.toml` can start with:
@@ -55,30 +88,28 @@ event exactly when applicable. Use checked arithmetic and explicit limits for
 growing collections so boundary inputs cannot overflow, underflow, or grow
 state without bound.
 
-### Register and verify the crate
+### Verify the crate
 
 The Cargo package name is the contract name used by project scripts. Verify
 Cargo discovers the new package, run its tests and formatting check, then build
 the WASM artifact:
 
 ```bash
-CONTRACT=my-contract
 cargo metadata --no-deps --format-version 1
-cargo test -p "$CONTRACT"
+cargo test -p my-contract
 cargo fmt --all -- --check
-cargo build -p "$CONTRACT" --release --target wasm32v1-none
+cargo build -p my-contract --release --target wasm32-unknown-unknown
 ```
 
-In the `cargo metadata` output, confirm that the package appears with the name
-in `CONTRACT`. The build artifact is
-`target/wasm32v1-none/release/my_contract.wasm` (Cargo replaces hyphens in the
-package name with underscores for the artifact filename).
+In the `cargo metadata` output, confirm that the package appears with the
+expected name. The build artifact is
+`target/wasm32-unknown-unknown/release/my_contract.wasm` (Cargo replaces
+hyphens in the package name with underscores for the artifact filename).
 
-No separate registry entry is needed for deployment: the deployment and
-contract-sync scripts accept the Cargo package name through `CONTRACT`. If the
-new contract needs its own benchmark, benchmark CI job, or other contract-
-specific workflow, register it in the corresponding script or
-`.github/workflows/` file as well.
+The deployment and contract-sync scripts accept the Cargo package name through
+`CONTRACT`. Register any contract-specific benchmark, fuzz target, or workflow
+in the corresponding manifest and `.github/workflows/` file as described in
+the checklist.
 
 ## Running Tests
 

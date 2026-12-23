@@ -8,139 +8,108 @@ stellar keys generate deployer
 make deploy-testnet CONTRACT=markets SOURCE_ACCOUNT=deployer
 ```
 
-The command builds the selected Cargo package for `wasm32v1-none`, verifies that
-the expected WASM artifact exists, and deploys it to Stellar testnet. Use a
-different configured network with `NETWORK` when needed:
+The command builds the selected Cargo package for `wasm32v1-none`, verifies
+that the expected WASM artifact exists, and deploys it to Stellar testnet. Use
+`NETWORK` to select another configured network:
 
 ```bash
 make deploy-testnet CONTRACT=fees SOURCE_ACCOUNT=deployer NETWORK=testnet
 ```
 
-The `CONTRACT` value is the package name from the contract's `Cargo.toml`.
-Package names containing dashes are supported. The deployer identity must be
-funded on the selected network before deployment.
-
-This workflow deploys the WASM only. Contract-specific initialization, if
-required by a future contract, should be run as an explicit follow-up command
-using the returned contract ID.
+`CONTRACT` is the package name from the contract's `Cargo.toml`. Package names
+containing dashes are supported. The deployer identity must be funded on the
+selected network.
 
 ## Full deployment sequence
 
-Deploying a contract with `make deploy-testnet` only uploads the WASM. Stateful
-contracts must then be initialized with `stellar contract invoke` before they
-accept traffic, and the oracle registry must be populated before it can return
-prices.
+Deploying a contract with `make deploy-testnet` only uploads its WASM. The
+modular prediction-market flow needs the contracts initialized and their
+cross-contract addresses configured before resolution can run. Use the same
+funded Stellar account as `SOURCE_ACCOUNT` and as the `admin` argument.
 
-### What each contract needs at init
+### Initialization parameters and dependencies
 
-Every `initialize` entrypoint takes the deployer's Stellar **account** address
-as `admin` (the same identity used for `SOURCE_ACCOUNT`), calls
-`admin.require_auth()`, and rejects re-initialization, so it must be invoked
-exactly once per contract. None of the current contracts take a sibling
-contract's ID as an `initialize` argument — there is no init-time
-cross-contract dependency to satisfy. Contract addresses are bound at runtime
-instead (see [Runtime wiring](#runtime-wiring)).
-
-Contracts with an `initialize` entrypoint:
-
-| Contract | `initialize` signature | Required parameters |
+| Contract | Initialization / setup | Required addresses or parameters |
 |---|---|---|
-| `admin` | `initialize(admin: Address)` | `admin` account |
-| `allowlist` | `initialize(admin: Address)` | `admin` account |
-| `monitor` | `initialize(admin: Address)` | `admin` account |
-| `reporting` | `initialize(admin: Address)` | `admin` account |
-| `fees` | `initialize(admin: Address)` | `admin` account (also seeds the default fee config, 2.00% platform fee) |
-| `validators` | `initialize(admin: Address, min_stake: i128, max_stake: i128)` | `admin` account, stake window in stroops (`0 ≤ min_stake ≤ max_stake`) |
-| `migrate` | `initialize(admin: Address, version: u32)` | `admin` account, target version (`1 ≤ version ≤ 2`) |
-| `predictify-hybrid` | `initialize(admin: Address, platform_fee_percentage: Option<i128>, allowed_assets: Option<Vec<Address>>)` | `admin` account, optional platform fee in basis points (must fall within the contract's enforced min/max), optional allowlist of asset contract addresses |
+| `admin` | `initialize(admin: Address)` | Admin account |
+| `oracles` | `initialize(admin: Address, max_staleness_seconds: u64)`, then `add_oracle(admin: Address, oracle: Address)` | Admin account, maximum accepted price age, and each oracle provider address |
+| `markets` | `initialize(admin: Address)` | Admin account; no oracle address is accepted during initialization |
+| `resolution` | `initialize(admin: Address)`, then `set_integrations(admin: Address, markets: Address, oracle: Address)` | Admin account, Markets contract address, and Oracles registry contract address |
 
-Contracts with **no `initialize`** — deploy only, then use their runtime
-entrypoints:
+Initialization requires authorization from the supplied admin account and
+should be called once per contract. The `admin` parameter is a Stellar
+**account** address, not the address of the Admin contract.
 
-| Contract | Post-deploy setup |
-|---|---|
-| `oracles` | Register each price-feed oracle with `add_oracle(admin: Address, oracle: Address)` before any consumer reads prices |
-| `markets` | Stub — only `version` and `get_market` are implemented; no init, no cross-contract wiring |
-| `resolution` | Stub — only `version`; no init |
-| `disputes` | Stub — only `version`; no init |
-| `auction` | Stateless `capabilities`; ready immediately |
-| `analytics` | Stateless `record_event` / `aggregate` / `percentile`; ready immediately |
+### Required order
 
-`betting` is a library/event-surface crate, not a deployable contract, so it is
-not deployed on its own.
+1. **Admin** — deploy and initialize it first to establish the administration
+   contract. Use its admin account as the signer and `admin` value in the
+   following steps.
+2. **Oracles** — deploy and initialize with the admin account and the maximum
+   accepted price age in seconds. Register each external oracle provider with
+   `add_oracle` before resolution is used.
+3. **Markets** — deploy and initialize with the admin account. The current
+   `Markets.initialize` signature accepts only `admin`; the oracle registry
+   address is not passed to Markets. Market creation stores the resolution
+   source as market metadata.
+4. **Resolution** — deploy and initialize with the admin account. Then call
+   `set_integrations` with the deployed Markets and Oracles registry addresses.
+   Resolution uses Markets to read/update market state and the Oracles registry
+   to retrieve registered oracle addresses and results.
 
-### Recommended order
+The order ensures each referenced contract exists before Resolution is wired.
+The address passed as `oracle` to `set_integrations` is the Oracles registry,
+not an individual oracle provider.
 
-1. **Fund the deployer identity** on the target network. This account is the
-   `admin` passed to every `initialize`, so reuse a single identity for the whole
-   sequence.
-2. **Admin-bearing contracts** (`admin`, `validators`, `fees`, `allowlist`,
-   `monitor`, `reporting`, `migrate`) — deploy and `initialize` each, passing the
-   same admin account. They are independent of one another; deploy `admin` first
-   so its record is the canonical admin reference. `validators` and `migrate`
-   additionally require `min_stake` / `max_stake` and `version`.
-3. **No-init contracts** (`oracles`, `markets`, `resolution`, `disputes`,
-   `auction`, `analytics`) — deploy. Then populate the `oracles` registry with
-   `add_oracle` before any consumer reads prices.
-4. **Monolith** (`predictify-hybrid`) — if you deploy the full-featured single
-   contract instead of the modular stubs, `initialize` it with the admin account
-   and the optional fee/allowlist. Oracle addresses are bound per market at
-   creation time, not here.
+### Example commands
 
-### Example: deploy and initialize one contract
+Set the signing account address:
 
 ```bash
-# Admin account used for every initialize call
 ADMIN_ADDRESS=$(stellar keys address deployer)
+```
 
-# 1. Deploy
+Deploy and initialize Admin:
+
+```bash
 make deploy-testnet CONTRACT=admin SOURCE_ACCOUNT=deployer
-# → prints: Deployed admin to testnet: <ADMIN_CONTRACT_ID>
-
-# 2. Initialize (call exactly once; requires the admin's signature)
-stellar contract invoke \
-  --id <ADMIN_CONTRACT_ID> \
-  --source-account deployer \
-  --network testnet \
+stellar contract invoke --id <ADMIN_CONTRACT_ID> --source-account deployer --network testnet \
   -- initialize --admin "$ADMIN_ADDRESS"
 ```
 
-For contracts with extra parameters, pass them after `--admin`:
+Deploy and initialize Oracles, then register an oracle provider that implements
+the required price-feed capability:
 
 ```bash
-# validators: also set the stake window in stroops
-stellar contract invoke --id <VALIDATORS_CONTRACT_ID> --source-account deployer --network testnet \
-  -- initialize --admin "$ADMIN_ADDRESS" --min_stake 100000000 --max_stake 1000000000000
-
-# migrate: also set the target version (1 or 2)
-stellar contract invoke --id <MIGRATE_CONTRACT_ID> --source-account deployer --network testnet \
-  -- initialize --admin "$ADMIN_ADDRESS" --version 2
-
-# predictify-hybrid: Option args take JSON (null means None)
-stellar contract invoke --id <PREDICTIFY_CONTRACT_ID> --source-account deployer --network testnet \
-  -- initialize --admin "$ADMIN_ADDRESS" --platform-fee-percentage null --allowed-assets null
+make deploy-testnet CONTRACT=oracles SOURCE_ACCOUNT=deployer
+stellar contract invoke --id <ORACLES_CONTRACT_ID> --source-account deployer --network testnet \
+  -- initialize --admin "$ADMIN_ADDRESS" --max_staleness_seconds 3600
+stellar contract invoke --id <ORACLES_CONTRACT_ID> --source-account deployer --network testnet \
+  -- add_oracle --admin "$ADMIN_ADDRESS" --oracle <ORACLE_PROVIDER_CONTRACT_ID>
 ```
 
-### Runtime wiring
+Deploy and initialize Markets, then Resolution and configure its integrations:
 
-Contract addresses are not passed into `initialize`; they are bound at runtime
-in two places:
+```bash
+make deploy-testnet CONTRACT=markets SOURCE_ACCOUNT=deployer
+stellar contract invoke --id <MARKETS_CONTRACT_ID> --source-account deployer --network testnet \
+  -- initialize --admin "$ADMIN_ADDRESS"
 
-- **Oracle registry** — after deploying `oracles`, register each external
-  price-feed contract so `get_price` / `get_price_data` can call it:
-  ```bash
-  stellar contract invoke --id <ORACLES_CONTRACT_ID> --source-account deployer --network testnet \
-    -- add_oracle --admin "$ADMIN_ADDRESS" --oracle <ORACLE_PRICE_FEED_CONTRACT_ID>
-  ```
-- **Per-market oracle** — in `predictify-hybrid`, each market is created with its
-  own `oracle_config.oracle_address` (and optional `fallback_oracle_config`) via
-  `create_market`. The oracle address is therefore supplied when a market is
-  created, not when the contract is initialized.
+make deploy-testnet CONTRACT=resolution SOURCE_ACCOUNT=deployer
+stellar contract invoke --id <RESOLUTION_CONTRACT_ID> --source-account deployer --network testnet \
+  -- initialize --admin "$ADMIN_ADDRESS"
+stellar contract invoke --id <RESOLUTION_CONTRACT_ID> --source-account deployer --network testnet \
+  -- set_integrations --admin "$ADMIN_ADDRESS" --markets <MARKETS_CONTRACT_ID> --oracle <ORACLES_CONTRACT_ID>
+```
+
+Other admin-managed contracts can be deployed and initialized independently.
+`betting` is a library/event-surface crate, not a deployable contract.
+`predictify-hybrid` is a separate single-contract deployment option and is not
+part of the modular sequence.
 
 > The flags in the `invoke` examples mirror the on-chain parameter names. If
 > your Stellar CLI version rejects underscores, use the kebab-case equivalent
-> (for example `--min-stake`) or confirm the exact spelling with
-> `stellar contract invoke --help`.
+> or confirm the exact spelling with `stellar contract invoke --help`.
 
 ## Verify staging and production
 
